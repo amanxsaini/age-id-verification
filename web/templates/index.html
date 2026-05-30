@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Age Verification</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css">
+  <style>
+    body {
+      background: #f0f2f5;
+      font-family: 'Segoe UI', sans-serif;
+    }
+
+    .container {
+      max-width: 700px;
+      margin: 40px auto;
+      background: white;
+      padding: 30px;
+      border-radius: 10px;
+      box-shadow: 0 0 15px rgba(0, 0, 0, 0.1);
+    }
+
+    video, #idPreview, #recordedPreview {
+      border-radius: 8px;
+      border: 1px solid #ccc;
+      margin-top: 10px;
+    }
+
+    h1 {
+      font-size: 26px;
+      margin-bottom: 20px;
+      color: #007bff;
+    }
+
+    #resultSection {
+      margin-top: 30px;
+      background: #f9f9f9;
+      padding: 20px;
+      border-left: 5px solid #007bff;
+      border-radius: 6px;
+    }
+
+    .result-log {
+      max-height: 300px;
+      overflow-y: auto;
+      padding-right: 10px;
+    }
+
+    .result-log-entry {
+      background: #e8f4ff;
+      border-left: 5px solid #0066ff;
+      padding: 15px;
+      margin-bottom: 12px;
+      border-radius: 6px;
+      font-size: 15px;
+    }
+
+    #countdownOverlay {
+      display: none;
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      font-size: 72px;
+      font-weight: bold;
+      color: #fff;
+      text-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
+      pointer-events: none;
+    }
+
+    .video-wrapper {
+      position: relative;
+      display: inline-block;
+    }
+
+    #recordingIndicator {
+      display: none;
+      margin-top: 8px;
+      color: #dc3545;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Age Verification System</h1>
+    <p class="text-muted">
+      Upload an Aadhar card and complete a short live verification.
+      After a {{ countdown_seconds }}-second countdown, we record a
+      {{ record_seconds }}-second video to confirm you are present, then use EasyOCR
+      (with auto-rotation) to read your date of birth and OpenCV to check image quality.
+    </p>
+
+    <div id="cameraStatus" class="alert alert-warning" style="display: none;"></div>
+    <div id="successAlert" class="alert alert-success" style="display: none;"></div>
+    <div id="errorAlert" class="alert alert-danger" style="display: none;"></div>
+
+    <form id="verifyForm">
+      <!-- ── ID upload ── -->
+      <div class="mb-3">
+        <label for="idCardInput" class="form-label">Upload Aadhar Card (JPG, PNG, or PDF)</label>
+        <input type="file" class="form-control" id="idCardInput" accept="image/*,.pdf" required>
+        <img id="idPreview" src="" alt="ID Preview" style="max-width: 100%; display: none;" />
+      </div>
+
+      <!-- ── Live verification (replaces single-frame selfie capture) ── -->
+      <div class="mb-3">
+        <label class="form-label">Live Verification</label><br>
+
+        <div class="video-wrapper">
+          <!-- Live webcam feed — stays visible during countdown and recording -->
+          <video id="webcam" width="320" height="240" autoplay muted playsinline></video>
+          <div id="countdownOverlay">3</div>
+        </div>
+
+        <p id="recordingIndicator" style="display: none;">
+          ● Recording… Please blink once while recording
+        </p>
+
+        <button type="button" id="startLiveBtn" class="btn btn-secondary mt-2">
+          Start Live Verification
+        </button>
+
+        <!-- Preview of the recorded clip so the user can confirm before submitting -->
+        <div id="recordedPreviewContainer" style="display: none; margin-top: 15px;">
+          <label class="form-label">Recorded clip preview</label><br>
+          <video id="recordedPreview" width="320" height="240" controls playsinline></video>
+        </div>
+      </div>
+
+      <button type="submit" class="btn btn-primary w-100" id="verifyBtn">Verify Age</button>
+    </form>
+
+    <div id="resultSection" style="display:none;">
+      <h4 class="mt-4">Verification Result</h4>
+      <p><strong>Date of Birth:</strong> <span id="dob">—</span></p>
+      <p><strong>Age:</strong> <span id="age">—</span></p>
+      <p><strong>OCR Confidence:</strong> <span id="ocrConfidence">—</span></p>
+      <p><strong>ID Quality:</strong> <span id="idQuality">—</span></p>
+      <p><strong>Video Frame Quality:</strong> <span id="selfieQuality">—</span></p>
+      <p><strong>Liveness:</strong> <span id="livenessStatus">—</span></p>
+      <p><strong>Face Match (ID vs live video):</strong> <span id="faceMatchStatus">—</span></p>
+      <p><strong>Status:</strong> <span id="status">—</span></p>
+    </div>
+
+    <div class="mt-5">
+      <h4>Past Results</h4>
+      <div id="resultLog" class="result-log"></div>
+    </div>
+  </div>
+
+  <script>
+    /*
+     * ── State variables ──
+     * capturedVideoBlob holds the finished recording that we will upload.
+     * mediaRecorder is the browser API object that encodes webcam frames into a file.
+     * recordedChunks is an array of Blob pieces emitted while recording.
+     */
+    const COUNTDOWN_SECONDS = {{ countdown_seconds }};
+    const RECORD_SECONDS = {{ record_seconds }};
+
+    let capturedVideoBlob = null;
+    let mediaRecorder = null;
+    let recordedChunks = [];
+    let webcamStream = null;
+
+    const webcam = document.getElementById("webcam");
+    const startLiveBtn = document.getElementById("startLiveBtn");
+    const verifyBtn = document.getElementById("verifyBtn");
+    const cameraStatus = document.getElementById("cameraStatus");
+    const successAlert = document.getElementById("successAlert");
+    const errorAlert = document.getElementById("errorAlert");
+    const idCardInput = document.getElementById("idCardInput");
+    const idPreview = document.getElementById("idPreview");
+    const countdownOverlay = document.getElementById("countdownOverlay");
+    const recordingIndicator = document.getElementById("recordingIndicator");
+    const recordedPreview = document.getElementById("recordedPreview");
+    const recordedPreviewContainer = document.getElementById("recordedPreviewContainer");
+
+    function clearAlerts() {
+      errorAlert.style.display = "none";
+      errorAlert.textContent = "";
+      successAlert.style.display = "none";
+      successAlert.textContent = "";
+    }
+
+    function showError(message) {
+      successAlert.style.display = "none";
+      errorAlert.textContent = message;
+      errorAlert.style.display = "block";
+    }
+
+    function showSuccess(message) {
+      errorAlert.style.display = "none";
+      successAlert.textContent = message;
+      successAlert.style.display = "block";
+    }
+
+    function formatQuality(quality) {
+      if (!quality || Object.keys(quality).length === 0) {
+        return "Not checked";
+      }
+
+      const overall = quality.overallStatus || (quality.passed ? "Good" : "Needs Improvement");
+      if (overall === "Good") {
+        return "Good";
+      }
+
+      const issues = [];
+      if (quality.blurStatus && quality.blurStatus !== "Good") {
+        issues.push(`Sharpness: ${quality.blurStatus}`);
+      }
+      if (quality.brightnessStatus && quality.brightnessStatus !== "Good") {
+        issues.push(`Lighting: ${quality.brightnessStatus}`);
+      }
+
+      return issues.length
+        ? `Needs Improvement (${issues.join(", ")})`
+        : "Needs Improvement";
+    }
+
+    function sleep(ms) {
+      return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    /*
+     * Request webcam access once when the page loads.
+     * The same MediaStream is reused for the live preview AND for MediaRecorder.
+     */
+    navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
+      audio: false,
+    })
+      .then(stream => {
+        webcamStream = stream;
+        webcam.srcObject = stream;
+        cameraStatus.textContent = "Camera access granted.";
+        cameraStatus.className = "alert alert-success";
+        cameraStatus.style.display = "block";
+      })
+      .catch(error => {
+        cameraStatus.textContent = "Camera access blocked or not available.";
+        cameraStatus.className = "alert alert-danger";
+        cameraStatus.style.display = "block";
+        startLiveBtn.disabled = true;
+        console.error(error);
+      });
+
+    idCardInput.addEventListener("change", (event) => {
+      const file = event.target.files[0];
+      if (file && file.type.startsWith("image")) {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          idPreview.src = e.target.result;
+          idPreview.style.display = "block";
+        };
+        reader.readAsDataURL(file);
+      }
+    });
+
+    /*
+     * ── Live verification flow ──
+     * 1. Show a 3-second countdown (3, 2, 1) so the user can get ready.
+     * 2. Record for 3 seconds with MediaRecorder.
+     * 3. Show a preview of the finished clip.
+     *
+     * MediaRecorder basics:
+     *   - You pass it a MediaStream (our webcam feed).
+     *   - Call .start() to begin encoding frames into video chunks.
+     *   - The browser fires "dataavailable" events with Blob fragments.
+     *   - Call .stop() to finalize; "onstop" fires when the file is complete.
+     *   - We pick "video/webm" because Chrome/Firefox/Edge support it natively.
+     */
+    startLiveBtn.addEventListener("click", async () => {
+      clearAlerts();
+
+      if (!webcamStream) {
+        showError("Webcam is not available. Allow camera access and refresh.");
+        return;
+      }
+
+      startLiveBtn.disabled = true;
+      capturedVideoBlob = null;
+      recordedPreviewContainer.style.display = "none";
+
+      // ── Phase 1: countdown ──
+      countdownOverlay.style.display = "block";
+      for (let i = COUNTDOWN_SECONDS; i >= 1; i--) {
+        countdownOverlay.textContent = String(i);
+        await sleep(1000);
+      }
+      countdownOverlay.style.display = "none";
+
+      // ── Phase 2: MediaRecorder capture ──
+      recordedChunks = [];
+
+      // Prefer VP8 WebM — OpenCV decodes it more reliably on macOS than VP9.
+      const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
+        ? "video/webm;codecs=vp8"
+        : MediaRecorder.isTypeSupported("video/webm")
+          ? "video/webm"
+          : "";
+
+      mediaRecorder = mimeType
+        ? new MediaRecorder(webcamStream, { mimeType })
+        : new MediaRecorder(webcamStream);
+
+      /*
+       * Every time the recorder has encoded a chunk of video, append it.
+       * With no timeslice argument to .start(), we usually get one big chunk on stop.
+       */
+      mediaRecorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          recordedChunks.push(event.data);
+        }
+      };
+
+      /*
+       * When recording finishes, merge all chunks into a single Blob (the video file).
+       * We store it in capturedVideoBlob and show a preview <video> element.
+       */
+      mediaRecorder.onstop = () => {
+        const blobType = mediaRecorder.mimeType || "video/webm";
+        capturedVideoBlob = new Blob(recordedChunks, { type: blobType });
+
+        // Revoke any previous object URL to avoid memory leaks.
+        if (recordedPreview.src) {
+          URL.revokeObjectURL(recordedPreview.src);
+        }
+        recordedPreview.src = URL.createObjectURL(capturedVideoBlob);
+        recordedPreviewContainer.style.display = "block";
+        recordingIndicator.style.display = "none";
+        startLiveBtn.disabled = false;
+      };
+
+      recordingIndicator.style.display = "block";
+      // 100 ms timeslices help OpenCV read more than one frame from the saved WebM.
+      mediaRecorder.start(100);
+
+      await sleep(RECORD_SECONDS * 1000);
+      if (mediaRecorder.state === "recording") {
+        mediaRecorder.stop();
+      }
+    });
+
+    verifyBtn.addEventListener("click", async (e) => {
+      e.preventDefault();
+      clearAlerts();
+
+      const idCard = idCardInput.files[0];
+      if (!idCard || !capturedVideoBlob) {
+        showError("Please upload an ID and complete live verification first.");
+        return;
+      }
+
+      const formData = new FormData();
+      formData.append("id_card", idCard);
+
+      /*
+       * Append the recorded video blob as "liveness_video".
+       * The third argument is the filename the server sees — we use .webm
+       * because that is what MediaRecorder produces in most browsers.
+       */
+      formData.append("liveness_video", capturedVideoBlob, "liveness.webm");
+
+      verifyBtn.disabled = true;
+      verifyBtn.textContent = "Verifying...";
+
+      try {
+        const response = await fetch("/verify", {
+          method: "POST",
+          body: formData
+        });
+
+        const result = await response.json();
+
+        if (result.success) {
+          showSuccess(`Verification complete. Age ${result.age} — DOB ${result.dob}.`);
+        } else if (!response.ok) {
+          const message = result.error || result.message || "Verification failed.";
+          showError(message);
+        } else {
+          showError(result.message || "Verification did not pass all checks.");
+        }
+
+        const skippedOcr = !result.dob && !result.ocr?.dob;
+        document.getElementById("dob").textContent = result.dob || (
+          skippedOcr ? "— (not read — failed an earlier step)" : "—"
+        );
+        document.getElementById("age").textContent =
+          result.age != null ? result.age + " years" : (skippedOcr ? "— (not calculated)" : "—");
+        document.getElementById("ocrConfidence").textContent =
+          result.ocr?.confidence != null ? result.ocr.confidence + "%" : "—";
+        document.getElementById("idQuality").textContent = formatQuality(result.idQuality);
+        document.getElementById("selfieQuality").textContent = formatQuality(result.selfieQuality);
+        document.getElementById("livenessStatus").textContent =
+          result.liveness?.passed
+            ? `Passed (${result.liveness.blinks} blink(s))`
+            : (result.liveness?.message || "Not checked");
+        document.getElementById("faceMatchStatus").textContent =
+          result.faceMatch?.passed
+            ? `Matched (score ${result.faceMatch.distance})`
+            : (result.faceMatch?.message || "Not checked");
+        document.getElementById("status").textContent =
+          result.success ? "Verified (18+)" : (result.message || "Not verified");
+        document.getElementById("resultSection").style.display = "block";
+
+        const logEntry = document.createElement("div");
+        logEntry.className = "result-log-entry";
+        logEntry.innerHTML = `
+          <p><strong>DOB:</strong> ${result.dob || "—"}</p>
+          <p><strong>Age:</strong> ${result.age != null ? result.age + " years" : "—"}</p>
+          <p><strong>Liveness:</strong> ${result.liveness?.passed ? "Pass" : "Fail"}</p>
+          <p><strong>Face match:</strong> ${result.faceMatch?.passed ? "Pass" : "Fail"}</p>
+          <p><strong>Status:</strong> ${result.success ? "Verified" : (result.message || "Failed")}</p>
+        `;
+        document.getElementById("resultLog").prepend(logEntry);
+
+      } catch (error) {
+        showError("Could not reach the server. Is app.py running?");
+        console.error(error);
+      } finally {
+        verifyBtn.disabled = false;
+        verifyBtn.textContent = "Verify Age";
+      }
+    });
+  </script>
+</body>
+</html>

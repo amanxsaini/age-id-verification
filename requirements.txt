@@ -1,0 +1,19 @@
+# Python 3.11 — Age ID Verification
+# OCR uses EasyOCR (not pytesseract). Do not upgrade mediapipe past 0.10.9 on macOS.
+
+# Web
+flask>=3.0.0,<4
+flask-cors>=4.0.0
+python-dotenv>=1.0.0
+
+# Vision / ML
+opencv-python>=4.8.0,<5
+mediapipe==0.10.9
+easyocr>=1.7.0
+
+# Images (EXIF + PDF rasterization)
+Pillow>=10.0.0
+pdf2image>=1.17.0
+
+# Production server (Procfile / Render)
+gunicorn>=22.0.0
